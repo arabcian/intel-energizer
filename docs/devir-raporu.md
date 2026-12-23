@@ -5,13 +5,14 @@ Benimle Türkçe konuş.
 ## Geçmiş
 1. **İlk oturum:** Üç repo için 14 hata bulgusu verdim. Intel 1. madde (güç limiti kilidi ile termal alarm çakışması) bilerek atlandı, kalan 13 bulgu düzeltildi.
 2. **İkinci oturum (bu rapor):** O oturumun açık kusurları (Intel 1–3, NVIDIA 4) ve devir raporundaki tüm iddialar kodda doğrulandı. Doğrulanan kusurlar düzeltildi ve `main` dalları ileri sarıldı.
+   Aynı oturumda kalan dört madde de düzeltildi: Intel 1 (ilk oturumda atlanmıştı), NVIDIA `write --global --dry-run` doğrulaması, NVIDIA deneme profilinin okunma anı ve Ryzen polkit. Ryzen polkit kapsamına wheel/sudo grubu olmayan dağıtımlar da dahil.
 
 ## Repolar ve güncel durum (2026-12-23)
 | Repo | `main` | Bu oturumun commit'leri |
 |---|---|---|
-| `arabcian/intel-energizer` | `343f6be` | `68cde99`, `343f6be` |
-| `arabcian/nvidia-curve-optimizer` | `3489c63` | `3489c63` |
-| `arabcian/ryzen-curve-optimizer` | `b5816a6` | `b5816a6` |
+| `arabcian/intel-energizer` | `2905de8` | `68cde99`, `343f6be`, `2905de8` (+ bu rapor) |
+| `arabcian/nvidia-curve-optimizer` | `d0df060` | `3489c63`, `1148bb9`, `d0df060` |
+| `arabcian/ryzen-curve-optimizer` | `5ca24a5` | `b5816a6`, `5ca24a5` |
 
 - Bu oturumun işi üç repoda da `claude/laughing-meitner-incxbr` dalında ve `main` ile aynı commit'te.
 - Önceki oturumun `claude/inspiring-bohr-pfg9h0` dalı yalnızca ryzen ve nvidia uzak repolarında duruyor.
@@ -47,16 +48,36 @@ Benimle Türkçe konuş.
   - Yeni alan `Profile.mchbar_raw` ve yeni adım `power.mchbar_stock` bu değeri geri yazıyor.
   - `reset` her zaman geri yüklüyor. Kaynak değişiminde yalnızca yeni kaynağın profili MCHBAR'a kendisi yazmıyorsa geri yükleniyor (`full_apply_with`).
 
-**NVIDIA `3489c63`**
-- **Deneme sonu:** Önceden VRAM kilidi ve güç limiti koşulsuz sıfırlanıyordu. GUI profilleri güç limitini hiç vermiyor, bu yüzden deneme sonu cTGP/Dynamic Boost'u eziyor ve kullanıcının VRAM kilidini siliyordu.
-  - Şimdi GUI denemenin profil adını gönderiyor (`trialProfile_`, `"profile"` alanı).
-  - Helper yalnızca o profilin ayarladıklarını sıfırlıyor (`trial_extras`).
-  - Profil yoksa veya okunamıyorsa her şey eskisi gibi stoka dönüyor. USAGE.md güncellendi.
+**Intel `2905de8` (Intel 1: güç limiti kilidi ile termal alarm çakışması)**
+- Kilitli `MSR_PKG_POWER_LIMIT` (lock_power veya firmware) sıfırlamaya kadar düşürülemiyor. Buna rağmen alarm her döngüde başarısız bir yazma deniyor, temizlenince de kilitli değeri geri yüklemeye çalışıyordu.
+- Helper, `daemon.alarm` ile `lock_power`'ı birlikte içeren açılış yapılandırmasını kaydetmeyi reddediyor (`boot_within_gui_floor`).
+- Daemon'un yüklemesi (`parse_boot`) değişmedi: orada reddetmek mevcut bir dosyanın undervolt'unu da düşürürdü.
+- Daemon alarm tetiklenince limitlerin kilitli olduğunu bir kez yazıyor. Kilitliyken hiçbir şey yazmıyor ve düşürmediği bir şeyi geri yüklemiyor.
+
+**NVIDIA `3489c63`, `d0df060` (deneme sonu)**
+- Önceden VRAM kilidi ve güç limiti koşulsuz sıfırlanıyordu. GUI profilleri güç limitini hiç vermiyor, bu yüzden deneme sonu cTGP/Dynamic Boost'u eziyor ve kullanıcının VRAM kilidini siliyordu.
+- Şimdi helper, başarılı her GUI uygulamasından sonra profilin hangi ekleri ayarladığını root'a ait `/run/nvcurve-gui/nvcurve_trial_extras_<gpu>.json` dosyasına yazıyor (`note_trial_extras`, `trial_extras`).
+- Deneme sonu bu notu okuyor (`read_trial_extras`), profil dosyasını okumuyor. Not yoksa veya okunamıyorsa her şey eskisi gibi stoka dönüyor. USAGE.md güncellendi.
+- `3489c63`'teki "GUI profil adını gönderir" yaklaşımı `d0df060` ile geri alındı. GUI artık o commit'ten önceki haliyle aynı.
+
+**NVIDIA `1148bb9` (`write --global --dry-run`)**
+- Önizleme `--global` için hiçbir doğrulama yapmıyordu. Şimdi eğriyi okuyor (root gerekir, hiçbir şey yazılmaz), aynı noktaları seçiyor ve aynı doğrulamayı çalıştırıyor.
   - "Denemeden önceki değerlere dön" önerisi uygulanmadı: NVML VRAM kilidi aralığını okuyamıyor ve eğri de bilinçli olarak stoka dönüyor.
 - **Statik testler:** `tests/nvcurve_safety_static_test.py`, `56d9608`'den beri 3 testte kırıktı. Nedeni, o commit'teki bilinçli değişikliklerle eskiyen 4 metin eşleşmesiydi. Testler yeni sıralamaya göre güncellendi. Eski "çekirdek sınırı en son yazılır" kuralının gerekçesi git geçmişinde bulunamadı.
 
 **Ryzen `b5816a6`**
 - `PhysCore::coreId` park edilmiş CCD için açıkça `std::nullopt` yapıldı. Bu `-Wmissing-field-initializers` uyarısını susturuyor, davranış değişmedi.
+
+**Ryzen `5ca24a5` (polkit)**
+- Salt okunur `health-reader` artık yalnızca yerel etkin oturumdaki yöneticiye parolasız.
+  - Diğer yerel etkin oturumlar `auth_admin_keep` alıyor: bir kez parola, sonra polkit'in önbellek süresi.
+  - Uzak oturumlar her seferinde parola giriyor.
+  - Policy varsayılanı (hiçbir kural eşleşmezse) de `auth_admin_keep`.
+- Yönetici grupları artık sabit değil: kurala `@ADMIN_GROUPS@` olarak yazılıyor.
+  - `install.sh` mevcut gruplar arasından `wheel`, `sudo` ve `admin`'i buluyor. `--admin-group=G1,G2` veya `RCO_ADMIN_GROUPS` bu listeyi değiştiriyor.
+  - Grup adları doğrulanıyor ve yükseltmede kurulu kuraldaki gruplar korunuyor.
+  - Hiç grup yoksa kurulum uyarı basıyor ve kimse parolasız değil. Bu durum, Seviye 1'in yönetici izninde de geçerli.
+  - README güncellendi.
 
 ## Rapor düzeltmeleri
 - Intel `intel_cpustress` "takılması" hata değildi: optimize edilmemiş test profilinde ağır stres testleri yavaş çalışıyordu. `main`'deki `[profile.test] opt-level = 2` bunu çözmüş, test şimdi yaklaşık 45 sn sürüyor.
@@ -71,29 +92,39 @@ Benimle Türkçe konuş.
 - **Intel MCHBAR:**
   - Stok değeri yalnızca bu araç o açılışta MCHBAR'a ilk kez yazmadan önce kaydediliyor. Kopya kilitliyse yazılmıyor ve kaydedilmiyor.
   - `/run` yeniden başlatmada silindiği için kayıt her açılışta yeniden oluşuyor.
-- **NVIDIA deneme:**
-  - Profil dosyası deneme başında değil, deneme sonunda okunuyor. GUI deneme sürerken başka işlemleri engelliyor. Başka bir yazıcının dosyayı bu arada değiştirmesi denenmedi.
-  - Eski bir GUI `"profile"` göndermezse tam stok sıfırlaması yapılıyor.
+- **Intel alarm:**
+  - Hem alarm hem `lock_power` içeren mevcut bir dosya daemon'da hâlâ yükleniyor. Bu durumda alarm yalnızca bir kez günlüğe yazıyor.
+  - Alarm limitleri düşürdükten sonra kilitleyen bir tam uygulama gelirse, alarm temizlenirken geri yükleme bir kez hata veriyor.
+- **NVIDIA deneme notu:**
+  - Not yalnızca helper'ın GUI uygulamalarında yazılıyor. CLI ve autoload yazmıyor; deneme de yalnızca GUI'de var.
+  - Not yazımı başarısız olursa aynı GPU için daha eski bir not kalabilir ve deneme sonu o notu kullanır.
+- **NVIDIA dry-run:** `write --global --dry-run` artık root istiyor, çünkü canlı eğriyi okuyor.
+- **Ryzen polkit:**
+  - Yönetici olmayan yerel kullanıcıya uzun bir CO Search sırasında, polkit'in önbellek süresi (genellikle 5 dk) doldukça yeniden parola sorulabilir.
+  - Kural polkit'in gerçek JS motorunda değil, node ile taklit edilerek sınandı. Kullandığı `Array.prototype.some` ES5'tir.
 - **NVIDIA 2:** "Etkin sınırı kesin geri okuma" yapılmadı. NVML'de kilitli saat aralığını okuyan bir çağrı yok. Sınır yazıldıktan sonra eğri başarısız olursa önceki eğriye değil stoka dönülüyor.
 - **Ryzen:**
   - Per-core arama `core_id` boşluklu CPU'larda çalışmaz. Slotu `core_id`'den türetmek donanımda doğrulanmadı.
   - `health-reader boots` yalnızca mevcut açılışı veriyor, GUI önceki açılışı doğrulayamıyor.
-  - Polkit kuralı salt okunur eylemlere, yönetici olmasa da her yerel etkin oturumda parolasız izin veriyor (`49-ryzen-curve-optimizer.rules`, `READ_ONLY_IDS`).
-- **Bildirilen ölü kod/uyarı:** NVIDIA root-helper test derlemesinde kullanılmayan `gpu` import uyarısı var. Önceden vardı, dokunulmadı.
+- **Bildirilen ölü kod/uyarı:** NVIDIA root-helper'da kullanılmayan `gpu` import uyarısı var; normal derlemede de çıkıyor. Önceden vardı, dokunulmadı.
 
 ## Test durumu
-- **Intel:** Tam `cargo test` geçti: kütüphane 54, `intel-cpustress` 19 (+1 ignored), `intel-uv-helper` 2. `cargo build --bins` uyarısız.
+- **Intel:** Tam `cargo test` geçti: kütüphane 54, `intel-cpustress` 19 (+1 ignored). `cargo build --bins` uyarısız.
+  - `intel-uv-helper` 3 test. Alarm + kilit reddi testi yeni; düzeltmeden önce kırılıyordu.
+  - Alarm döngüsünün çalışma zamanı davranışının birim testi yok.
   - MCHBAR için 2 yeni test var. Düzeltme kaldırılınca ikisi de kırılıyor.
   - Guard davranışının birim testi yok, çünkü root dosyalarına ve açılış kimliğine bağlı. Yalnızca saf `guard_verdict` testi var.
 - **NVIDIA:**
   - `cargo test --workspace`: 56 test geçti, `trial_extras` testi dahil.
-  - Statik test 18/18.
+  - Statik test 20/20. Global dry-run ve deneme notu için iki yeni test var; ikisi de düzeltmeden önce kırılıyordu.
   - GUI Qt6 ile derlendi.
 - **Ryzen:**
   - `cargo test` geçti (26 + 5).
   - GUI uyarısız derlendi. `-DRCO_BUILD_TESTS=ON` ile `ctest` 7/7.
   - `bash -n install.sh` tamam.
-  - Kurulum, polkit kuralları ve `health-reader` çalıştırılmadı.
+  - `DESTDIR` ile staged kurulum denendi: otomatik grup algılama, `--admin-group`, yükseltmede koruma, geçersiz ad reddi ve grup yokken uyarı (sahte `getent` ile).
+  - Kural, node ile polkit taklit edilerek üç grup senaryosunda doğrulandı. Betik repoya eklenmedi.
+  - Gerçek polkit, gerçek kurulum ve `health-reader` çalıştırılmadı.
 - Qt6 (`qt6-base-dev`, `qt6-svg-dev`) yalnızca o oturumun konteynerine kuruldu. Yeni oturumda GUI derlemek için yeniden kurulmalı.
 - Hiçbir şey gerçek CPU/GPU üzerinde denenmedi.
 
@@ -104,6 +135,4 @@ Benimle Türkçe konuş.
 - Doğrulanabilir hedef koy, hatayı önce testle göster, sonra düzelt.
 
 ## Sıradaki iş
-Bekleyen bir isteğim yok. Henüz el atılmamış iki konu:
-- Intel 1. madde (güç limiti kilidi ile termal alarm çakışması).
-- Donanım üzerinde doğrulama.
+Bekleyen bir isteğim yok. Henüz yapılmamış tek iş donanım üzerinde doğrulama: CPU/GPU üzerinde ve gerçek polkit ile.
