@@ -154,7 +154,7 @@ impl BootConfig {
 // machine has run GUARD_SETTLE after it, or the daemon stops cleanly before that (a shutdown or restart,
 // not a lockup). A boot that finds the file from an *earlier* boot for the very same boot configuration
 // was cut short: that configuration is quarantined (nothing applied) until the file's content changes or
-// the guard file is removed.
+// the guard file is removed; either applies it under a fresh guard.
 pub const GUARD_DIR: &str = "/var/lib/intel-energizer";
 pub const GUARD_FILE: &str = "/var/lib/intel-energizer/boot-guard.json";
 const GUARD_SETTLE: Duration = Duration::from_secs(60);
@@ -186,6 +186,16 @@ fn read_guard() -> Option<(String, String)> {
 fn write_guard(boot_id: &str, config: &str) -> Result<(), String> {
     crate::secure_dir(GUARD_DIR)?;
     crate::write_root_file(GUARD_FILE, json!({"boot_id": boot_id, "config": config}).to_string().as_bytes())
+}
+
+/// Writes this boot's guard for the boot file as it is now; Some(GUARD_SETTLE deadline) when written.
+fn arm_guard() -> Option<Instant> {
+    let bid = crate::boot_id();
+    let fp = fingerprint().filter(|_| !bid.is_empty())?;
+    match write_guard(&bid, &fp) {
+        Ok(()) => Some(Instant::now() + GUARD_SETTLE),
+        Err(e) => { eprintln!("intel-energizer: boot guard not written ({e}); applying anyway"); None }
+    }
 }
 
 /// Retry pacing for a full apply that failed (and was rolled back): a few tries, further apart each
@@ -503,10 +513,7 @@ pub fn run_daemon() -> i32 {
                                Change {BOOT_FILE} or remove {GUARD_FILE} to try again");
                     quarantined = Some(fp);
                 }
-                Guard::Fresh => match write_guard(&bid, &fp) {
-                    Ok(()) => guard_settle = Some(Instant::now() + GUARD_SETTLE),
-                    Err(e) => eprintln!("intel-energizer: boot guard not written ({e}); applying anyway"),
-                },
+                Guard::Fresh => guard_settle = arm_guard(),
                 // A daemon restart within GUARD_SETTLE: this boot's guard is still pending.
                 Guard::SameBoot => guard_settle = Some(Instant::now() + GUARD_SETTLE),
             }
@@ -523,7 +530,8 @@ pub fn run_daemon() -> i32 {
                 Ok(c) => {
                     cfg = c; applied = None; retry.reset(); hold_retry.reset();
                     if quarantined.is_some() && quarantined != fingerprint() {
-                        quarantined = None;
+                        // The new configuration is applied under a guard of its own, like a boot's first apply.
+                        quarantined = None; guard_settle = arm_guard();
                         eprintln!("intel-energizer: boot configuration changed — quarantine lifted");
                     }
                     eprintln!("intel-energizer: configuration reloaded");
@@ -532,7 +540,8 @@ pub fn run_daemon() -> i32 {
             }
         }
         if quarantined.is_some() && !std::path::Path::new(GUARD_FILE).exists() {
-            quarantined = None; applied = None;
+            // Applied again under a fresh guard: another lockup quarantines it at the very next boot.
+            quarantined = None; applied = None; guard_settle = arm_guard();
             eprintln!("intel-energizer: {GUARD_FILE} removed — quarantine lifted");
         }
         let hm = hold_mtime();
