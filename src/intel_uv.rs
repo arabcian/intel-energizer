@@ -656,6 +656,9 @@ pub struct Profile {
     pub pp0: Option<f64>,
     /// Clear the PL1/PL2 enable bits of the MCHBAR copy (ThrottleStop "MMIO Lock" without the zeroing).
     pub mchbar_disable: bool,
+    /// Raw value to put back into the MCHBAR copy (reset / source switch): the copy as first seen this
+    /// boot, before a profile mirrored into it or disabled it.
+    pub mchbar_raw: Option<u64>,
     /// MSR_POWER_CTL bit 1.
     pub c1e: Option<bool>,
     /// MSR_PKG_CST_CONFIG_CONTROL bits 3:0, on every CPU: lower only, never when locked.
@@ -1097,7 +1100,7 @@ fn turbo_stock(cur: u64) -> Result<u64, String> {
     Ok(cur)
 }
 
-/// Firmware's PL1/PL2, TCC offset, BD PROCHOT and IccMax as first seen this boot, noted just before
+/// Firmware's PL1/PL2 (and their MCHBAR copy), TCC offset, BD PROCHOT and IccMax as first seen this boot, noted just before
 /// this tool first writes them. A power-source switch or a reset can then put back what a profile
 /// changed but the next one does not name. /run is cleared on reboot, like the registers.
 const STOCK_FILE: &str = "/run/intel-energizer/intel-stock.json";
@@ -1144,6 +1147,8 @@ pub fn stock_profile(stock: &Value, wanted: Option<&Profile>) -> Profile {
         if want(|w| w.pl1.is_some()) { p.pl1 = pl("pl1"); }
         if want(|w| w.pl2.is_some()) { p.pl2 = pl("pl2"); }
     }
+    // The MCHBAR copy a profile mirrored into or disabled: the effective limit is the lower of both copies.
+    if want(|w| w.mchbar_disable || (w.mchbar && (w.pl1.is_some() || w.pl2.is_some()))) { p.mchbar_raw = stock["mchbar"].as_u64(); }
     if want(|w| w.tjoffset.is_some()) { p.tjoffset = stock["tcc"].as_u64(); }
     if want(|w| w.disable_bdprochot.is_some()) { p.disable_bdprochot = stock["bdprochot_disabled"].as_bool(); }
     for &k in ICC_PLANES {
@@ -1402,6 +1407,7 @@ fn apply_ex(p: &Profile, rollback: bool) -> Value {
                         if old >> 63 == 1 { msg += "; MCHBAR copy is locked, left alone"; }
                         else {
                             prior_mm = Some(old);
+                            stock_note("mchbar", None, json!(old));
                             m.write64(mmio_val);
                             let mb = m.read64();
                             msg += if mb == mmio_val { "; MCHBAR mirrored" } else { "; MCHBAR write did not stick" };
@@ -1528,12 +1534,29 @@ fn apply_ex(p: &Profile, rollback: bool) -> Value {
             let old = m.read64();
             let new = mmio_disable(old)?;
             prior = Some(old);
+            stock_note("mchbar", None, json!(old));
             m.write64(new);
             if m.read64() != new { return Err("MCHBAR readback differs".into()); }
             Ok("MCHBAR PL1/PL2 disabled (the MSR limits rule alone)".into())
         })();
         if let Some(c) = prior { undo.push(("power.mchbar_disable".into(), Undo::Mchbar(c))); }
         all &= step(&mut results, "power.mchbar_disable".into(), r);
+    }
+
+    if let Some(raw) = p.mchbar_raw {
+        let mut prior = None;
+        let r = (|| {
+            let m = mchbar_base().and_then(|b| Mmio::open(b + MCHBAR_PKG_LIMIT_OFFSET, true).map_err(|e| format!("/dev/mem: {e}")))?;
+            let old = m.read64();
+            if old == raw { return Ok("MCHBAR copy already stock".into()); }
+            if old >> 63 == 1 { return Err("MCHBAR copy is locked".into()); }
+            prior = Some(old);
+            m.write64(raw);
+            if m.read64() != raw { return Err("MCHBAR readback differs".into()); }
+            Ok("MCHBAR copy back to stock".into())
+        })();
+        if let Some(c) = prior { undo.push(("power.mchbar_stock".into(), Undo::Mchbar(c))); }
+        all &= step(&mut results, "power.mchbar_stock".into(), r);
     }
 
     if let Some(on) = p.c1e {
@@ -1806,6 +1829,7 @@ pub fn reset_profile() -> Profile {
     // (recorded before the first write) goes back too; a locked power limit is left out, it cannot be written.
     let stock = stock_profile(&stock_load(), None);
     if !pkg_power_limit_locked() { p.pl1 = stock.pl1; p.pl2 = stock.pl2; }
+    p.mchbar_raw = stock.mchbar_raw;
     p.tjoffset = stock.tjoffset;
     p.disable_bdprochot = stock.disable_bdprochot;
     p.iccmax = stock.iccmax;
@@ -2152,6 +2176,21 @@ mod tests {
         assert!(pl4_check(120_000_000, 100.0).is_ok());
         assert!(pl4_check(120_000_000, 121.0).is_err());
         assert!(pl4_check(0, 100.0).is_err());  // stock unknown (0): nothing is "lower"
+    }
+
+    #[test]
+    fn stock_restores_the_mchbar_copy_a_profile_wrote() {
+        let stock = json!({"pl1": {"watts": 28.0, "seconds": 28.0, "clamp": true}, "mchbar": 0x0042_8118_00DD_8118u64});
+        // reset: everything recorded, the MCHBAR copy too (the effective limit is the lower of both copies).
+        assert_eq!(stock_profile(&stock, None).mchbar_raw, Some(0x0042_8118_00DD_8118));
+        let mirrored = parse_profile(&json!({"power": {"pl1": {"watts": 15}}})).unwrap();
+        assert_eq!(stock_profile(&stock, Some(&mirrored)).mchbar_raw, Some(0x0042_8118_00DD_8118));
+        let disabled = parse_profile(&json!({"power": {"mchbar": false, "mchbar_disable": true}})).unwrap();
+        assert_eq!(stock_profile(&stock, Some(&disabled)).mchbar_raw, Some(0x0042_8118_00DD_8118));
+        // A profile that never wrote the copy has nothing of it to put back; nothing recorded, nothing invented.
+        let msr_only = parse_profile(&json!({"power": {"pl1": {"watts": 15}, "mchbar": false}})).unwrap();
+        assert_eq!(stock_profile(&stock, Some(&msr_only)).mchbar_raw, None);
+        assert_eq!(stock_profile(&json!({}), None).mchbar_raw, None);
     }
 
     #[test]

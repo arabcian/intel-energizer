@@ -140,6 +140,9 @@ impl BootConfig {
             if p.tjoffset.is_none() && s.tjoffset.is_some() { p.tjoffset = s.tjoffset; filled = true; }
             if p.disable_bdprochot.is_none() && s.disable_bdprochot.is_some() { p.disable_bdprochot = s.disable_bdprochot; filled = true; }
             for i in s.iccmax { if !p.iccmax.iter().any(|m| m.0 == i.0) { p.iccmax.push(i); filled = true; } }
+            // Unless this profile writes the MCHBAR copy itself (mirror or disable).
+            let writes_mchbar = p.mchbar_disable || (p.mchbar && (p.pl1.is_some() || p.pl2.is_some()));
+            if !writes_mchbar && s.mchbar_raw.is_some() { p.mchbar_raw = s.mchbar_raw; filled = true; }
         }
         (mine.is_some() || !p.voltage.is_empty() || filled).then_some(p)
     }
@@ -148,9 +151,10 @@ impl BootConfig {
 // ── boot guard ─────────────────────────────────────────────────────────────
 // An undervolt that locks the machine up is stored in the boot file and would be applied again at the
 // next boot, forever. The guard file is written before the first apply of a boot and removed once the
-// machine has run GUARD_SETTLE after it. A boot that finds the file from an *earlier* boot for the very
-// same boot configuration was cut short: that configuration is quarantined (nothing applied) until the
-// file's content changes or the guard file is removed.
+// machine has run GUARD_SETTLE after it, or the daemon stops cleanly before that (a shutdown or restart,
+// not a lockup). A boot that finds the file from an *earlier* boot for the very same boot configuration
+// was cut short: that configuration is quarantined (nothing applied) until the file's content changes or
+// the guard file is removed.
 pub const GUARD_DIR: &str = "/var/lib/intel-energizer";
 pub const GUARD_FILE: &str = "/var/lib/intel-energizer/boot-guard.json";
 const GUARD_SETTLE: Duration = Duration::from_secs(60);
@@ -503,7 +507,8 @@ pub fn run_daemon() -> i32 {
                     Ok(()) => guard_settle = Some(Instant::now() + GUARD_SETTLE),
                     Err(e) => eprintln!("intel-energizer: boot guard not written ({e}); applying anyway"),
                 },
-                Guard::SameBoot => {}
+                // A daemon restart within GUARD_SETTLE: this boot's guard is still pending.
+                Guard::SameBoot => guard_settle = Some(Instant::now() + GUARD_SETTLE),
             }
         }
     }
@@ -525,6 +530,10 @@ pub fn run_daemon() -> i32 {
                 }
                 Err(e) => eprintln!("intel-energizer: reload failed, keeping the old config: {e}"),
             }
+        }
+        if quarantined.is_some() && !std::path::Path::new(GUARD_FILE).exists() {
+            quarantined = None; applied = None;
+            eprintln!("intel-energizer: {GUARD_FILE} removed — quarantine lifted");
         }
         let hm = hold_mtime();
         if hm != hold_stamp {
@@ -660,6 +669,8 @@ pub fn run_daemon() -> i32 {
         let nap = guard_settle.map_or(nap, |t| nap.min(t.saturating_duration_since(Instant::now()).as_millis() as u64 + 50));
         wait(rd, nap);
     }
+    // A clean stop (shutdown, restart) before GUARD_SETTLE: this boot was not cut short.
+    if guard_settle.is_some() { let _ = std::fs::remove_file(GUARD_FILE); }
     eprintln!("intel-energizer: daemon stopped");
     0
 }
@@ -740,6 +751,17 @@ mod tests {
         let locked = parse_boot(&json!({"ac": {"power": {"pl1": {"watts": 90}}, "lock_power": true}, "battery": null})).unwrap();
         assert!(locked.ac.as_ref().is_some_and(|p| p.lock_power));
         assert!(locked.full_apply_with(false, &stock).is_none());
+    }
+    #[test]
+    fn source_switch_restores_the_mchbar_copy() {
+        let stock = json!({"pl1": {"watts": 28.0, "seconds": 28.0, "clamp": true}, "mchbar": 0x00DD_8118u64});
+        // No battery profile: its stock PL1 goes to the MSR only, so the MCHBAR copy AC mirrored needs its own restore.
+        let c = parse_boot(&json!({"ac": {"power": {"pl1": {"watts": 90}}}, "battery": null})).unwrap();
+        assert_eq!(c.full_apply_with(false, &stock).unwrap().mchbar_raw, Some(0x00DD_8118));
+        // A battery profile that mirrors its limits writes the copy itself: no second write over it.
+        let own = parse_boot(&json!({"ac": {"power": {"pl1": {"watts": 90}}}, "battery": {"voltage": {"core": -40}}})).unwrap();
+        let bat = own.full_apply_with(false, &stock).unwrap();
+        assert!(bat.mchbar && bat.pl1.is_some() && bat.mchbar_raw.is_none());
     }
 
     #[test]
