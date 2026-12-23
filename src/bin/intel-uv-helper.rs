@@ -43,6 +43,10 @@ fn within_gui_floor(p: &intel_uv::Profile) -> Result<(), String> {
 
 fn boot_within_gui_floor(c: &Value) -> Result<(), String> {
     let b = parse_boot(c)?;
+    // A locked PL1/PL2 cannot be lowered until reset: the alarm would never take effect.
+    if b.alarm.is_some() && b.ac.iter().chain(&b.battery).any(|p| p.lock_power) {
+        return Err("daemon.alarm cannot lower a power limit that lock_power locks: use one of them".into());
+    }
     b.ac.iter().chain(&b.battery).try_for_each(within_gui_floor)
 }
 
@@ -208,5 +212,16 @@ mod tests {
         let deep = json!({"ac": {"voltage": {"core": -100}}, "battery": {"voltage": {"core": -400}}});
         assert!(boot_within_gui_floor(&ok).is_ok());
         assert!(boot_within_gui_floor(&deep).is_err());
+    }
+
+    #[test]
+    fn alarm_and_power_lock_are_refused_together() {
+        let alarm = json!({"temp_c": 95, "pl1_w": 25, "pl2_w": 35});
+        let locked = json!({"ac": {"power": {"pl1": {"watts": 45}}, "lock_power": true}, "battery": null, "daemon": {"alarm": alarm}});
+        assert!(boot_within_gui_floor(&locked).is_err());
+        let unlocked = json!({"ac": {"power": {"pl1": {"watts": 45}}}, "battery": null, "daemon": {"alarm": alarm}});
+        assert!(boot_within_gui_floor(&unlocked).is_ok());
+        let no_alarm = json!({"ac": {"power": {"pl1": {"watts": 45}}, "lock_power": true}, "battery": null});
+        assert!(boot_within_gui_floor(&no_alarm).is_ok());
     }
 }

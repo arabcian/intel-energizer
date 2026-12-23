@@ -650,17 +650,23 @@ pub fn run_daemon() -> i32 {
                 // An unreadable temperature changes nothing: an active alarm stays active (and enforced).
                 match intel_uv::package_temp().and_then(|t| alarm_transition(alarm_saved.is_some(), t, &a).map(|on| (t, on))) {
                     Some((t, true)) => if let Some((raw, ..)) = intel_uv::live_pl() {
-                        eprintln!("intel-energizer: alarm: package {t} °C ≥ {} °C — lowering PL1/PL2", a.temp_c);
+                        if raw >> 63 == 1 {
+                            eprintln!("intel-energizer: alarm: package {t} °C ≥ {} °C, but PL1/PL2 are locked until reset — cannot lower them", a.temp_c);
+                        } else {
+                            eprintln!("intel-energizer: alarm: package {t} °C ≥ {} °C — lowering PL1/PL2", a.temp_c);
+                        }
                         alarm_saved = Some(raw);
                     },
-                    Some((t, false)) => if let Some(raw) = alarm_saved.take() {
+                    // Saved while locked: nothing was lowered, nothing to give back.
+                    Some((t, false)) => if let Some(raw) = alarm_saved.take().filter(|r| r >> 63 == 0) {
                         eprintln!("intel-energizer: alarm cleared at {t} °C — power limits restored");
                         if let Err(e) = intel_uv::restore_pl(raw, caps) { eprintln!("intel-energizer: alarm restore: {e}"); }
                     },
                     None => {}
                 }
                 // Every tick while active: the periodic re-apply or the EC may have raised them again.
-                if let (true, Some((_, l1, l2))) = (alarm_saved.is_some(), intel_uv::live_pl()) {
+                // A locked limit (firmware, or lock_power) cannot be written: no failing write every tick.
+                if let (true, Some((_, l1, l2))) = (alarm_saved.is_some(), intel_uv::live_pl().filter(|l| l.0 >> 63 == 0)) {
                     let (p1, p2) = alarm_limits((l1, l2), &a);
                     // Only terms that are set (≥ 1 W) and above the alarm value are written.
                     let req = |w: f64, live: f64| (w >= 1.0 && w < live).then_some(intel_uv::PlReq { watts: w, seconds: None, clamp: None });
@@ -670,7 +676,7 @@ pub fn run_daemon() -> i32 {
             }
             None => {
                 // Alarm removed from the config while active: give the limits back.
-                if let Some(raw) = alarm_saved.take() { let _ = intel_uv::restore_pl(raw, caps); }
+                if let Some(raw) = alarm_saved.take().filter(|r| r >> 63 == 0) { let _ = intel_uv::restore_pl(raw, caps); }
             }
         }
         // A power-source change waiting out its debounce: look again as soon as it can be committed.
